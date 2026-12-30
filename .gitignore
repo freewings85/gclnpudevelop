@@ -1,0 +1,3 @@
+__pycache__/
+*.pyc
+chronos-2/config/prod.ini
