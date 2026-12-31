@@ -8,11 +8,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import re
-import random
 import uvicorn
 import torch
 import pandas as pd
-import numpy as np
 from typing import Optional
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -20,7 +18,7 @@ from pydantic import BaseModel
 from utils.response import success, fail
 from utils.read_data import read_all_inputs
 from utils.check_data import validate_all_data,check_lat_lng  # 数据检查可选，非必要
-from model_service import model_train,model_predict
+from model_service import model_train, model_predict, set_seed
 from selfconfig import registered_name
 from local_test import timeCol, targetCol, freqTs, seqLen, predLen, baseChronosPath, modelFinetunePath
 
@@ -28,37 +26,10 @@ import logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-# 设置随机数
-def set_seed(seed):
-    """
-    固定所有可能的随机种子，以保证实验的可复现性。
-    """
-    # Python内置随机数生成器
-    random.seed(seed)
-
-    # NumPy随机数生成器
-    np.random.seed(seed)
-
-    # PyTorch CPU随机数生成器
-    torch.manual_seed(seed)
-
-    # PyTorch GPU随机数生成器（如果使用GPU）
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed(seed)
-        # 为所有GPU设置种子
-        torch.cuda.manual_seed_all(seed)
-
-        # 禁用cuDNN的非确定性算法，以保证结果一致
-        # 注意：这可能会稍微降低训练速度
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-
-    # PyTorch NPU随机数生成器（如果使用NPU）
-    if hasattr(torch, "npu") and torch.npu.is_available():
-        torch.npu.manual_seed(seed)
-        torch.npu.manual_seed_all(seed)
-seed = 42
-set_seed(42)
+set_seed()
+if torch.cuda.is_available():
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
 project_name = os.path.basename(os.path.dirname(os.path.abspath(__file__)))

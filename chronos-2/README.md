@@ -94,6 +94,25 @@ curl -X POST "http://127.0.0.1:8090/jiangsu/js-dart-diff/finetune" \
 
 五个入口脚本均通过 `local_test.py` 读取公共配置（目标列 `day_ahead_clearing_price`、频率 15 分钟、上下文 `seqLen=1344`（14 天）、预测长度 `predLen=672`（7 天）），设备与基础模型路径在 GPU/NPU 上自动适配（`model_service.get_runtime_device()` 优先 `npu:0`，其次 `cuda`，最后 `cpu`；`local_test.baseChronosPath` 依次探测 `CHRONOS_BASE_MODEL_PATH`、`/data/hw-xyf/model/chronos-2`、`/mnt/model/chronos-2`）。
 
+### A800 与 950DT 单卡对比
+
+两台机器检出同一 Git 提交，在各自的容器内只暴露一张目标卡。在 `chronos-2/` 目录运行对应命令。基模位于仓库外，程序对 `config.json` 和 `model.safetensors` 校验 SHA-256。请为两端挂载同一份基模，基模的 `dropout_rate` 为 0.0，全参微调按项目配置设为 0.1。
+
+```bash
+# A800
+CHRONOS_BASE_MODEL_PATH=/data/hw-xyf/model/chronos-2 python3 -u run_benchmark.py --device a800
+
+# 950DT
+CHRONOS_BASE_MODEL_PATH=/mnt/model/chronos-2 python3 -u run_benchmark.py --device 950dt
+```
+
+- 对比环境使用 Python 3.12、PyTorch 2.10.0、chronos-forecasting 3.0.0、transformers 5.12.1、peft 0.19.1、accelerate 1.16.0、NumPy 2.1.3 和 pandas 2.3.3。GPU 使用 CUDA 12.8 版 PyTorch，NPU 使用 torch_npu 2.10.0.post7。旧版 `requirements.txt` 与此环境有差异。
+- 默认依次评估基模、从基模做 LoRA 微调并评估、从基模做全参微调并评估。可用 `--mode base` 仅跑基模，或用 `--mode lora`、`--mode full` 在基模评估之后只跑一种微调。推理读取 `save_model/` 下本次新增的模型目录。
+- `selfconfig.RANDOM_SEED = 42` 控制 Python、NumPy、PyTorch、CUDA / NPU、Trainer 的 `seed` 与 `data_seed`。批量入口还会设置子进程的 `PYTHONHASHSEED`。加载模型前和调用 `fit` 前均重置随机状态，覆盖 LoRA 初始化。不同硬件仍可能存在数值差异。
+- 对比入口设置 `CHRONOS_BENCHMARK=1`，统一使用 FP32，禁用 BF16、FP16、TF32/HF32 加速，显存不足时退出以避免自动缩小批量。普通服务和原始脚本仍按原逻辑选择精度及处理显存不足。请保存日志以核对 `BENCHMARK_FIT` 和 `BENCHMARK_TRAINER` 两组参数。
+- `reports/<设备>_<时间戳>/` 下包含设置、每个模型每周的 `ts,actual,pre_value` 明细与汇总表 `wape.csv`。按时间戳一一对应，拒绝缺失、重复或非有限值。`wape_pct = 100 × Σ|预测值 − 真实值| / Σ|真实值|`，零电价点计入误差。每个模型的 `ALL` 行汇总全部 2688 个点。
+- 运行 `python3 -m unittest test_run_benchmark` 可离线测试时间对齐、WAPE 计算与模型版本选择。
+
 ### 1. 五个入口文件
 
 | 入口脚本 | 功能 | 输入 | 输出 | 运行方式 |
@@ -105,11 +124,11 @@ curl -X POST "http://127.0.0.1:8090/jiangsu/js-dart-diff/finetune" \
 | `full_infer_test.py` | 全参微调模型推理 | `infer/` 下所有预测时点 + 指定全参模型版本 | `output_data/<modelVersion>/result_<时间戳>_<preDate>.{csv,json}` | `python full_infer_test.py <modelVersion 或模型目录>`，如 `python full_infer_test.py chronos2_full_202612300814` |
 
 说明：
-- 五个脚本每次都会遍历 `infer/预测时点.txt` 中的全部日期（当前为 `20261201`、`20261208`、`20261215`），每个时点输出 672 条（7 天，15 分钟粒度）。
+- 三个推理脚本每次都会遍历 `infer/预测时点.txt` 中的全部日期（当前为 `20261103`、`20261110`、`20261117`、`20261124`），每个时点输出 672 条（7 天，15 分钟粒度）。
 - 输出 CSV 列为 `ts,pre_value`，JSON 包含 `code/data/modelVersion/modelName`。
 - `ft_test.py` 与 `full_test.py` 默认均训练 250 步；模型保存目录名即 `modelVersion`，推理脚本可直接引用。
 - NPU 上的运行环境：容器 `cann-xiexin` 内 `/home/xiexin/xyf`（与宿主机 `/home/xiexin/xyf` 同一目录），使用系统 `python3`（torch 2.10.0+cpu、torch_npu 2.10.0.post7、chronos 3.0.0、transformers 5.12.1）。
-- 其他辅助文件：`build_val_dataset.py` 基于 12 月训练数据真实值与三路推理结果生成 `validation_data/val_dataset_<preDate>.csv`（列 `ts,actual`）。
+- 当前评估直接读取已有的 11 月验证集。`build_val_dataset.py` 的主程序依赖旧版 12 月数据，当前实验只复用其中的指标函数。
 
 ### 2. 数据目录 `input_data/sx-daprice-v3/`
 
@@ -120,30 +139,31 @@ input_data/sx-daprice-v3/
 │   └── sx_daprince_v2_微调_ossWeaHis_20260101_20261230_WT20261230133909390.csv
 └── infer/    # 推理输入数据
     ├── 预测时点.txt
-    ├── 20261201/
-    │   ├── 模型推理输入_sx-daprice-v2_inferenceFile1_20261201_*.csv  # 系统历史
-    │   ├── 模型推理输入_sx-daprice-v2_inferenceFile2_20261201_*.csv  # 系统未来
-    │   ├── 模型推理输入_sx-daprice-v2_inferenceFile3_20261201_*.csv  # 气象历史
-    │   └── 模型推理输入_sx-daprice-v2_inferenceFile4_20261201_*.csv  # 气象未来
-    ├── 20261208/  # 同上结构
-    └── 20261215/  # 同上结构
+    ├── 20261103/
+    │   ├── 模型推理输入_sx-daprice-v2_inferenceFile1_20261103_*.csv  # 系统历史
+    │   ├── 模型推理输入_sx-daprice-v2_inferenceFile2_20261103_*.csv  # 系统未来
+    │   ├── 模型推理输入_sx-daprice-v2_inferenceFile3_20261103_*.csv  # 气象历史
+    │   └── 模型推理输入_sx-daprice-v2_inferenceFile4_20261103_*.csv  # 气象未来
+    ├── 20261110/  # 同上结构
+    ├── 20261117/  # 同上结构
+    └── 20261124/  # 同上结构
 ```
 
 **`fine/`（微调训练集）**
-- `*ossSysHis*.csv`：系统侧训练数据，32064 行（已删除 2026 年 12 月数据，当前覆盖 `2026-01-01 00:00` 至 `2026-11-30 23:45`，15 分钟粒度），含 `ts`、目标列 `day_ahead_clearing_price`、负荷/风光/水电实际值、系统负荷与风光预测、日前出清价等 14 列。
-- `*ossWeaHis*.csv`：气象侧训练数据，32064 行、同样时间范围，首列 `ts`，其余为 11 个地市 7 类气象指标（辐照、80m/120m 风速、云量、温度、湿度、气压）加权所需的原始列（共 78 列）。
+- `*ossSysHis*.csv`：系统侧训练数据，29184 行（当前覆盖 `2026-01-01 00:00` 至 `2026-10-31 23:45`，15 分钟粒度），含 `ts`、目标列 `day_ahead_clearing_price`、负荷/风光/水电实际值、系统负荷与风光预测、日前出清价等 14 列。
+- `*ossWeaHis*.csv`：气象侧训练数据，29184 行、同样时间范围，首列 `ts`，其余为 11 个地市 7 类气象指标（辐照、80m/120m 风速、云量、温度、湿度、气压）加权所需的原始列（共 78 列）。
 - 训练时使用 14 天上下文 + 7 天窗口滑窗构造样本，`local_test.find_fine_files()` 取目录下最新文件。
 
 **`infer/`（推理输入集）**
-- `预测时点.txt`：记录目标列 `day_ahead_clearing_price` 以及各预测时点的 OSS 文件映射与 `preDate`；`local_test.list_infer_dates()` 从中解析预测日期。
-- 每个 `<preDate>` 子目录包含 4 个文件，命名规则 `模型推理输入_sx-daprice-v2_inferenceFile{1..4}_{preDate}_{时间戳}.csv`，对应 `local_test.find_infer_files()` 中的 `sys_his / sys_fut / wea_his / wea_fut`：
+- `预测时点.txt`：记录目标列 `day_ahead_clearing_price` 和各预测日期 `preDate`；`local_test.list_infer_dates()` 从中解析预测日期。
+- 每个 `<preDate>` 子目录包含 4 个文件，命名规则 `模型推理输入_sx-daprice-v2_inferenceFile{1..4}_{preDate}_{后缀}.csv`，对应 `local_test.find_infer_files()` 中的 `sys_his / sys_fut / wea_his / wea_fut`：
   - `File1`（`sys_his`）：系统历史 + 目标真实值，1344 行（预测日前 14 天），14 列；
-  - `File2`（`sys_fut`）：系统未来已知变量，576 行，7 列（另加日期日历特征后参与推理）；
+  - `File2`（`sys_fut`）：系统未来已知变量，672 行，7 列（另加日期日历特征后参与推理）；
   - `File3`（`wea_his`）：气象历史，1344 行，78 列；
   - `File4`（`wea_fut`）：气象未来，672 行，78 列。
 - 文件编码为 UTF-8（带 BOM），首行为表头。
 
-**`validation_data/`**：由 `build_val_dataset.py` 生成的 12 月验证数据（`val_dataset_20261201.csv`、`val_dataset_20261208.csv`、`val_dataset_20261215.csv`），均为 `ts,actual` 两列，各 672 行，与三路推理输出的时间点对齐。
+**`validation_data/`**：11 月验证数据（`val_dataset_20261103.csv`、`val_dataset_20261110.csv`、`val_dataset_20261117.csv`、`val_dataset_20261124.csv`），均为 `ts,actual` 两列，各 672 行，与三路推理输出的时间点对齐。
 
 
 

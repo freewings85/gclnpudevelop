@@ -10,6 +10,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import json
 import os
+import random
 import re
 import time
 import torch
@@ -31,7 +32,8 @@ import logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-from selfconfig import experiment_name,registered_name,artifact_path,base_alias,wea_city_weight,model_feature,train_fit_params
+from selfconfig import (RANDOM_SEED, experiment_name, registered_name, artifact_path,
+                        base_alias, wea_city_weight, model_feature, train_fit_params)
 import local_test as local_config
 from utils.mlflow_client import GenericMlflowClient
 from utils.loader_config import BaseConfig
@@ -43,8 +45,36 @@ if not config_path.is_file():
 cfg = BaseConfig(str(config_path))
 ml_cfg = cfg.get_config("mlflow_access")
 
+# 跨设备对比单独限制计算精度，服务和普通脚本沿用原有精度设置。
+BENCHMARK = os.environ.get("CHRONOS_BENCHMARK") == "1"
 _model_cache = {}
 _model_lock = threading.Lock()
+
+
+def configure_benchmark_precision():
+    if get_runtime_device().startswith("cuda"):
+        torch.backends.fp32_precision = "ieee"
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
+        torch.backends.cudnn.fp32_precision = "ieee"
+    elif get_runtime_device().startswith("npu"):
+        torch.npu.matmul.allow_hf32 = False
+        torch.npu.conv.allow_hf32 = False
+    else:
+        raise RuntimeError("对比实验需要 CUDA 或 NPU 设备")
+
+
+def set_seed():
+    """统一服务和本地实验的随机种子，在加载模型和初始化微调参数之前调用。"""
+    if BENCHMARK:
+        configure_benchmark_precision()
+    random.seed(RANDOM_SEED)
+    np.random.seed(RANDOM_SEED)
+    torch.manual_seed(RANDOM_SEED)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(RANDOM_SEED)
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.manual_seed_all(RANDOM_SEED)
+    logger.info("随机种子 seed=%d, device=%s", RANDOM_SEED, get_runtime_device())
 
 
 def get_runtime_device():
@@ -520,6 +550,12 @@ def loading_model_local(registered_name, alias=None, model_path=None, base_model
             str(local_path), device_map=runtime_device,
             local_files_only=True,
         )
+        if BENCHMARK:
+            param = next(predictor.model.parameters())
+            logger.info("模型参数 device=%s dtype=%s dropout_rate=%s", param.device, param.dtype,
+                        predictor.model.config.dropout_rate)
+            if param.dtype != torch.float32 or param.device.type != runtime_device.split(":")[0]:
+                raise RuntimeError("基准实验的模型设备或参数精度不符")
         relu_modules = ensure_relu_model(predictor.model, str(local_path))
         logger.info("模型激活校验通过: ReLU (%d 个激活模块)", relu_modules)
         _model_cache[cache_key] = predictor
@@ -530,8 +566,8 @@ def loading_model_local(registered_name, alias=None, model_path=None, base_model
 
 def model_predict(sys_his,wea_his,sys_fut,wea_fut,pre_date,seq_len,pred_len,freq_ts,time_col,target_col,model_version,model_path=None,
                   base_model_path=None):
-    # Run diff model inference.
     try:
+        set_seed()
         t0 = time.time()
         logger.info(f"\n================== 开始推理 ====================")
 
@@ -639,6 +675,16 @@ class FinetuneModeAuditCallback(TrainerCallback):
         self.mode = mode
 
     def on_train_begin(self, args, state, control, model=None, **kwargs):
+        if BENCHMARK:
+            keys = ("seed", "data_seed", "max_steps", "per_device_train_batch_size",
+                    "learning_rate", "optim", "weight_decay", "adam_beta1", "adam_beta2",
+                    "adam_epsilon", "max_grad_norm", "lr_scheduler_type", "warmup_steps",
+                    "gradient_accumulation_steps", "dataloader_num_workers", "fp16", "bf16", "tf32")
+            audit = {k: getattr(args, k) for k in keys}
+            audit.update(mode=self.mode, dtype=str(next(model.parameters()).dtype))
+            logger.info("BENCHMARK_TRAINER %s", json.dumps(audit, sort_keys=True))
+            if args.fp16 or args.bf16 or args.tf32 or audit["dtype"] != "torch.float32":
+                raise RuntimeError("训练精度与 FP32 对比设置不符")
         total = sum(p.numel() for p in model.parameters())
         trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
         logger.info("实际训练方式=%s，可训练参数=%s/%s (%.2f%%)",
@@ -646,6 +692,18 @@ class FinetuneModeAuditCallback(TrainerCallback):
         if self.mode == "full" and (isinstance(model, PeftModel) or trainable != total):
             raise ValueError("full 微调要求所有模型参数可训练，不能使用冻结参数的 LoRA 模型")
         return control
+
+
+def fit_with_seed(pipeline, train_inputs, fit_params):
+    # Chronos 在创建 Trainer 之前就会初始化 LoRA。
+    set_seed()
+    params = dict(fit_params, seed=RANDOM_SEED, data_seed=RANDOM_SEED)
+    if BENCHMARK:
+        # Chronos 默认仅在 CUDA SM80 及以上开启 BF16 和 TF32。
+        params.update(fp16=False, bf16=False, tf32=False, optim="adamw_torch_fused")
+        audit = {k: v for k, v in params.items() if k not in ("callbacks", "output_dir")}
+        logger.info("BENCHMARK_FIT %s", json.dumps(audit, sort_keys=True))
+    return pipeline.fit(inputs=train_inputs, **params)
 
 
 def make_finetune_version(model_fine_label, model_type):
@@ -658,6 +716,7 @@ def model_train_chronos_full(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
                 model_path="/workspace/xgw/ts-models/chronos-2",
                 model_finetune_path=None):
     try:
+        set_seed()
         logger.info(f"\n================== 开始训练 ====================")
         logger.info("微调入口：model_train_chronos_full，finetune_mode=full，base=%s", model_path)
         t0 = time.time()
@@ -742,11 +801,11 @@ def model_train_chronos_full(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
                         "weight_decay": 0.08,
                         "min_past": int(pred_len)
                     }
-                    finetuned_pipeline = pipeline.fit(inputs=train_inputs, **fit_params)
+                    finetuned_pipeline = fit_with_seed(pipeline, train_inputs, fit_params)
                     break  # 成功就跳出重试循环
 
                 except Exception as oom_exc:
-                    if not is_oom_error(oom_exc):
+                    if BENCHMARK or not is_oom_error(oom_exc):
                         raise
                     clear_device_cache()
 
@@ -788,6 +847,7 @@ def model_train_chronos_lora(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
                 model_path="/workspace/xgw/ts-models/chronos-2",
                 model_finetune_path=None):
     try:
+        set_seed()
         logger.info(f"\n================== 开始训练 ====================")
         logger.info("微调入口：model_train_chronos_lora，finetune_mode=lora，base=%s", model_path)
         t0 = time.time()
@@ -875,11 +935,11 @@ def model_train_chronos_lora(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
                         "weight_decay": 0.08,
                         "min_past": int(pred_len)
                     }
-                    lora_finetuned_pipeline = pipeline.fit(inputs=train_inputs, **fit_params)
+                    lora_finetuned_pipeline = fit_with_seed(pipeline, train_inputs, fit_params)
                     break  # 成功就跳出重试循环
 
                 except Exception as oom_exc:
-                    if not is_oom_error(oom_exc):
+                    if BENCHMARK or not is_oom_error(oom_exc):
                         raise
                     clear_device_cache()
 
@@ -924,6 +984,7 @@ def model_train_old(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,target_col
                 model_path="/workspace/xgw/ts-models/chronos-2",
                 model_finetune_path=None):
     try:
+        set_seed()
         logger.info(f"\n================== 开始训练 ====================")
         t0 = time.time()
 
@@ -1012,11 +1073,11 @@ def model_train_old(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,target_col
                         "weight_decay": 0.08,
                         "min_past": int(pred_len)
                     }
-                    lora_finetuned_pipeline = pipeline.fit(inputs=train_inputs, **fit_params)
+                    lora_finetuned_pipeline = fit_with_seed(pipeline, train_inputs, fit_params)
                     break  # 成功就跳出重试循环
 
                 except Exception as oom_exc:
-                    if not is_oom_error(oom_exc):
+                    if BENCHMARK or not is_oom_error(oom_exc):
                         raise
                     clear_device_cache()
 

@@ -76,6 +76,7 @@ model_feature = {
 # 训练数据直接读取 input_data/sx-daprice-v3/fine（其中 11/12 月数据已删除，仅保留 1–10 月）。
 
 # 恢复原始超参：250 步、lr 5e-5；全参模型开启 dropout_rate=0.1；不启用训练期掩码。
+RANDOM_SEED = 42
 train_fit_params = {
     'chronos2_lora': {'num_steps': 250, 'learning_rate': 5e-5},
     'chronos2_full': {'num_steps': 250, 'learning_rate': 5e-5, 'dropout_rate': 0.1},
