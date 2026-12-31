@@ -113,6 +113,10 @@ CHRONOS_BASE_MODEL_PATH=/mnt/model/chronos-2 python3 -u run_benchmark.py --devic
 - `reports/<设备>_<时间戳>/` 下包含设置、每个模型每周的 `ts,actual,pre_value` 明细与汇总表 `wape.csv`。按时间戳一一对应，拒绝缺失、重复或非有限值。`wape_pct = 100 × Σ|预测值 − 真实值| / Σ|真实值|`，零电价点计入误差。每个模型的 `ALL` 行汇总全部 2688 个点。
 - 运行 `python3 -m unittest test_run_benchmark` 可离线测试时间对齐、WAPE 计算与模型版本选择。
 
+#### 零 Dropout 补充实验
+
+两端在上面的命令末尾增加 `--zero-dropout`。该模式保留原有抽样、随机种子、LoRA 初始化和训练超参数，仅将全参微调的 `dropout_rate` 和 LoRA 的 `lora_dropout` 设为 0。基模配置本身已为 0，补充实验跳过基模推理。训练开始时会检查模型的 Dropout 模块及注意力层的概率，非零时中止。结果写入 `reports/<设备>_dropout0_<时间戳>/`。不加该开关时，原有实验设置保持不变。
+
 ### 1. 五个入口文件
 
 | 入口脚本 | 功能 | 输入 | 输出 | 运行方式 |

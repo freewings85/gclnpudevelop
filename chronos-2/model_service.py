@@ -47,6 +47,7 @@ ml_cfg = cfg.get_config("mlflow_access")
 
 # 跨设备对比单独限制计算精度，服务和普通脚本沿用原有精度设置。
 BENCHMARK = os.environ.get("CHRONOS_BENCHMARK") == "1"
+ZERO_DROPOUT = BENCHMARK and os.environ.get("CHRONOS_ZERO_DROPOUT") == "1"
 _model_cache = {}
 _model_lock = threading.Lock()
 
@@ -685,6 +686,14 @@ class FinetuneModeAuditCallback(TrainerCallback):
             logger.info("BENCHMARK_TRAINER %s", json.dumps(audit, sort_keys=True))
             if args.fp16 or args.bf16 or args.tf32 or audit["dtype"] != "torch.float32":
                 raise RuntimeError("训练精度与 FP32 对比设置不符")
+        if ZERO_DROPOUT:
+            # Chronos Attention 的 dropout 是浮点属性，其他层使用 nn.Dropout。
+            rates = [m.p for m in model.modules() if isinstance(m, torch.nn.Dropout)]
+            rates.extend(m.dropout for m in model.modules()
+                         if isinstance(getattr(m, "dropout", None), (int, float)))
+            if not rates or any(p != 0 for p in rates):
+                raise ValueError("零 Dropout 实验未通过训练模型检查")
+            logger.info("BENCHMARK_DROPOUT mode=%s checked=%d all_zero=true", self.mode, len(rates))
         total = sum(p.numel() for p in model.parameters())
         trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
         logger.info("实际训练方式=%s，可训练参数=%s/%s (%.2f%%)",
@@ -768,11 +777,11 @@ def model_train_chronos_full(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
         logger.info(f"模型加载 {time.time() - t1}s")
 
         _fit_cfg = dict(train_fit_params.get("chronos2_full", {}))
-        _dropout = float(_fit_cfg.get("dropout_rate", 0.0))
-        if _dropout > 0:
+        _dropout = 0.0 if ZERO_DROPOUT else float(_fit_cfg.get("dropout_rate", 0.0))
+        if ZERO_DROPOUT or _dropout > 0:
             # fit 内部 deepcopy model.config 后重建模型，改 config 即生效
             pipeline.model.config.dropout_rate = _dropout
-            logger.info("全参微调开启模型 dropout_rate=%.3f", _dropout)
+            logger.info("全参微调模型 dropout_rate=%.3f", _dropout)
         with tempfile.TemporaryDirectory() as output_temp_dir:
 
             # ===== OOM 自动降 batch_size 重试 =====
@@ -909,7 +918,7 @@ def model_train_chronos_lora(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
             lora_config = {
                 "r": 8,  # 秩（rank），常用 4~16
                 "lora_alpha": 16,  # 缩放因子，通常设为 r 的 2 倍
-                "lora_dropout": 0.2,  # Dropout 防止过拟合
+                "lora_dropout": 0.0 if ZERO_DROPOUT else 0.2,
                 "bias": "none",  # 不训练 bias（"none", "all", "lora_only"）
                 "target_modules": ["q", "v"],  # "wi", "wo"],
             }
@@ -1048,7 +1057,7 @@ def model_train_old(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,target_col
             lora_config = {
                 "r": 8,  # 秩（rank），常用 4~16
                 "lora_alpha": 16,  # 缩放因子，通常设为 r 的 2 倍
-                "lora_dropout": 0.2,  # Dropout 防止过拟合
+                "lora_dropout": 0.0 if ZERO_DROPOUT else 0.2,
                 "bias": "none",  # 不训练 bias（"none", "all", "lora_only"）
                 "target_modules": ["q", "v"],  # "wi", "wo"],
             }

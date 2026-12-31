@@ -32,6 +32,12 @@ class BenchmarkEvaluationTest(unittest.TestCase):
             runner.score("mock", "ALL", frame.assign(actual=0))
 
     def test_run_uses_original_scripts_and_pools_all_points(self):
+        self.check_run(zero_dropout=False)
+
+    def test_zero_dropout_only_changes_finetuning_and_skips_base(self):
+        self.check_run(zero_dropout=True)
+
+    def check_run(self, zero_dropout):
         dates = cfg.list_infer_dates()
         actuals = {d: pd.read_csv(runner.VAL_DIR / f"val_dataset_{d}.csv") for d in dates}
         versions = ["chronos2_base", "chronos2_lora_202612311200", "chronos2_full_202612311200"]
@@ -45,7 +51,9 @@ class BenchmarkEvaluationTest(unittest.TestCase):
             self.assertEqual(cwd, cfg.CURRENT_DIR)
             script, *args = command[2:]
             calls.append(script)
-            if script in ("ft_test.py", "full_test.py"):
+            training = script in ("ft_test.py", "full_test.py")
+            self.assertEqual(env["CHRONOS_ZERO_DROPOUT"], "1" if training and zero_dropout else "0")
+            if training:
                 self.assertEqual(args, [])
                 (models / versions[1 if script == "ft_test.py" else 2]).mkdir()
                 return
@@ -64,10 +72,13 @@ class BenchmarkEvaluationTest(unittest.TestCase):
             with patch.object(cfg, "modelFinetunePath", str(models)), \
                     patch.object(cfg, "save_result_root_path", str(results)), \
                     patch("run_benchmark.subprocess.run", side_effect=launch):
-                runner.run(["lora", "full"], Path(tmp))
+                runner.run(["lora", "full"], Path(tmp), zero_dropout=zero_dropout)
             summary = pd.read_csv(Path(tmp) / "wape.csv")
-        self.assertEqual(calls, ["base_test.py", "ft_test.py", "ft_infer_test.py",
-                                 "full_test.py", "full_infer_test.py"])
+        expected = ["base_test.py", "ft_test.py", "ft_infer_test.py", "full_test.py", "full_infer_test.py"]
+        if zero_dropout:
+            expected = expected[1:]
+            versions = versions[1:]
+        self.assertEqual(calls, expected)
         overall = summary[summary.pre_date == "ALL"]
         self.assertEqual(overall.model_version.tolist(), versions)
         total = pd.concat(actuals.values())

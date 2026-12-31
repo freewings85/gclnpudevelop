@@ -55,20 +55,21 @@ def evaluate(version, files, actuals, report_dir):
     return rows
 
 
-def execute(script, *args):
+def execute(script, *args, zero_dropout=False):
     env = dict(os.environ, PYTHONHASHSEED=str(RANDOM_SEED), CHRONOS_BENCHMARK="1",
-               ACCELERATE_MIXED_PRECISION="no")
+               ACCELERATE_MIXED_PRECISION="no", CHRONOS_ZERO_DROPOUT="1" if zero_dropout else "0")
     subprocess.run([sys.executable, "-u", script, *args], cwd=cfg.CURRENT_DIR, env=env, check=True)
 
 
-def run(modes, report_dir):
+def run(modes, report_dir, *, zero_dropout=False):
     dates = cfg.list_infer_dates()
     if not dates:
         raise ValueError("未找到预测时点")
     actuals = {d: checked_series(pd.read_csv(VAL_DIR / f"val_dataset_{d}.csv"), d, "actual")
                for d in dates}
     rows = []
-    for mode in ["base", *modes]:
+    # 补充实验仅微调，基模权重及其评估不受训练 Dropout 影响。
+    for mode in (modes if zero_dropout else ["base", *modes]):
         if mode == "base":
             version = "chronos2_base"
             command = ["base_test.py"]
@@ -77,7 +78,7 @@ def run(modes, report_dir):
             root = Path(cfg.modelFinetunePath)
             pattern = f"chronos2_{mode}_*"
             before = set(root.glob(pattern))
-            execute(f"{prefix}_test.py")
+            execute(f"{prefix}_test.py", zero_dropout=zero_dropout)
             created = [p for p in root.glob(pattern) if p.is_dir() and p not in before]
             if len(created) != 1:
                 raise RuntimeError(f"无法唯一确定本次 {mode} 微调模型目录 {created}")
@@ -115,7 +116,11 @@ def main():
     parser.add_argument("--device", choices=["a800", "950dt"], required=True)
     parser.add_argument("--mode", choices=["base", "lora", "full", "all"], default="all",
                         help="每次先评估基模，默认再分别微调并评估 LoRA 和全参模型")
+    parser.add_argument("--zero-dropout", action="store_true",
+                        help="补充实验：仅运行指定微调和推理，关闭基模及 LoRA 的训练 Dropout")
     args = parser.parse_args()
+    if args.zero_dropout and args.mode == "base":
+        parser.error("--zero-dropout 需要选择 lora、full 或 all")
     import torch
 
     if args.device == "950dt":
@@ -131,15 +136,16 @@ def main():
     os.environ["CHRONOS_DEVICE"] = target
     hashes = verify_base(Path(cfg.baseChronosPath))
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    report_dir = cfg.CURRENT_DIR / "reports" / f"{args.device}_{stamp}"
+    tag = "dropout0_" if args.zero_dropout else ""
+    report_dir = cfg.CURRENT_DIR / "reports" / f"{args.device}_{tag}{stamp}"
     report_dir.mkdir(parents=True)
     settings = dict(device=device, base=hashes, seed=RANDOM_SEED, target=cfg.targetCol,
                     context_length=cfg.seqLen, prediction_length=cfg.predLen, freq=cfg.freqTs,
-                    dates=cfg.list_infer_dates(), precision="fp32")
+                    dates=cfg.list_infer_dates(), precision="fp32", zero_dropout=args.zero_dropout)
     (report_dir / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
     print(f"设备 {device} | 基模 {cfg.baseChronosPath} | 报告 {report_dir}", flush=True)
     modes = {"base": [], "lora": ["lora"], "full": ["full"], "all": ["lora", "full"]}
-    run(modes[args.mode], report_dir)
+    run(modes[args.mode], report_dir, zero_dropout=args.zero_dropout)
 
 
 if __name__ == "__main__":
