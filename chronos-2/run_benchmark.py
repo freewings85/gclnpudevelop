@@ -15,6 +15,7 @@ import pandas as pd
 import local_test as cfg
 from build_val_dataset import VAL_DIR, compute_metrics
 from selfconfig import RANDOM_SEED
+from train_precision import PRECISIONS, expected_flags
 
 
 def checked_series(frame, date, column):
@@ -55,13 +56,15 @@ def evaluate(version, files, actuals, report_dir):
     return rows
 
 
-def execute(script, *args, zero_dropout=False):
+def execute(script, *args, zero_dropout=False, precision="default"):
     env = dict(os.environ, PYTHONHASHSEED=str(RANDOM_SEED), CHRONOS_BENCHMARK="1",
-               ACCELERATE_MIXED_PRECISION="no", CHRONOS_ZERO_DROPOUT="1" if zero_dropout else "0")
+               CHRONOS_TRAIN_PRECISION=precision, CHRONOS_ZERO_DROPOUT="1" if zero_dropout else "0")
+    # 由 Chronos 和 Trainer 决定混合精度，避免继承外部启动器的强制设置。
+    env.pop("ACCELERATE_MIXED_PRECISION", None)
     subprocess.run([sys.executable, "-u", script, *args], cwd=cfg.CURRENT_DIR, env=env, check=True)
 
 
-def run(modes, report_dir, *, zero_dropout=False):
+def run(modes, report_dir, *, zero_dropout=False, precision="default"):
     dates = cfg.list_infer_dates()
     if not dates:
         raise ValueError("未找到预测时点")
@@ -78,7 +81,7 @@ def run(modes, report_dir, *, zero_dropout=False):
             root = Path(cfg.modelFinetunePath)
             pattern = f"chronos2_{mode}_*"
             before = set(root.glob(pattern))
-            execute(f"{prefix}_test.py", zero_dropout=zero_dropout)
+            execute(f"{prefix}_test.py", zero_dropout=zero_dropout, precision=precision)
             created = [p for p in root.glob(pattern) if p.is_dir() and p not in before]
             if len(created) != 1:
                 raise RuntimeError(f"无法唯一确定本次 {mode} 微调模型目录 {created}")
@@ -98,7 +101,7 @@ def run(modes, report_dir, *, zero_dropout=False):
 def verify_base(base):
     # 两台机器上的预训练模型位于仓库外，配置与权重都必须一致。
     expected = {
-        "config.json": "71f83350eedd07abd1e1c885865ae4af922ce63ef910babc4bf5ebce50e9b4c0",
+        "config.json": "ef1143bfdc9c0376d9a056eefca46cb4b1ec3d0ffacd541ff56feb40fb708031",
         "model.safetensors": "ddcda3c7508bf2528087723e98a20707cc04b7f370ae275a9fd88078ddba4f42",
     }
     for name, digest in expected.items():
@@ -114,6 +117,8 @@ def verify_base(base):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=["a800", "950dt"], required=True)
+    parser.add_argument("--precision", choices=PRECISIONS, default="default",
+                        help="训练精度：默认沿用各平台设置，可选 fp32 或 bf16 做同精度对照")
     parser.add_argument("--mode", choices=["base", "lora", "full", "all"], default="all",
                         help="每次先评估基模，默认再分别微调并评估 LoRA 和全参模型")
     parser.add_argument("--zero-dropout", action="store_true",
@@ -136,16 +141,18 @@ def main():
     os.environ["CHRONOS_DEVICE"] = target
     hashes = verify_base(Path(cfg.baseChronosPath))
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    tag = "dropout0_" if args.zero_dropout else ""
+    tag = args.precision + ("_dropout0_" if args.zero_dropout else "_")
     report_dir = cfg.CURRENT_DIR / "reports" / f"{args.device}_{tag}{stamp}"
     report_dir.mkdir(parents=True)
     settings = dict(device=device, base=hashes, seed=RANDOM_SEED, target=cfg.targetCol,
                     context_length=cfg.seqLen, prediction_length=cfg.predLen, freq=cfg.freqTs,
-                    dates=cfg.list_infer_dates(), precision="fp32", zero_dropout=args.zero_dropout)
+                    dates=cfg.list_infer_dates(), precision=args.precision,
+                    expected_trainer=expected_flags(args.precision, target) if args.mode != "base" else None,
+                    zero_dropout=args.zero_dropout)
     (report_dir / "settings.json").write_text(json.dumps(settings, indent=2), encoding="utf-8")
     print(f"设备 {device} | 基模 {cfg.baseChronosPath} | 报告 {report_dir}", flush=True)
     modes = {"base": [], "lora": ["lora"], "full": ["full"], "all": ["lora", "full"]}
-    run(modes[args.mode], report_dir, zero_dropout=args.zero_dropout)
+    run(modes[args.mode], report_dir, zero_dropout=args.zero_dropout, precision=args.precision)
 
 
 if __name__ == "__main__":

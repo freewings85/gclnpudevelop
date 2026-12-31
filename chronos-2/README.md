@@ -96,7 +96,7 @@ curl -X POST "http://127.0.0.1:8090/jiangsu/js-dart-diff/finetune" \
 
 ### A800 与 950DT 单卡对比
 
-两台机器检出同一 Git 提交，在各自的容器内只暴露一张目标卡。在 `chronos-2/` 目录运行对应命令。基模位于仓库外，程序对 `config.json` 和 `model.safetensors` 校验 SHA-256。请为两端挂载同一份基模，基模的 `dropout_rate` 为 0.0，全参微调按项目配置设为 0.1。
+两台机器检出同一 Git 提交，在各自的容器内只暴露一张目标卡。在 `chronos-2/` 目录运行对应命令。基模位于仓库外，程序对 `config.json` 和 `model.safetensors` 校验 SHA-256。请为两端挂载同一份基模，基模和全参微调的 `dropout_rate` 均为 0.1，LoRA 另设 `lora_dropout=0.2`。
 
 ```bash
 # A800
@@ -109,13 +109,26 @@ CHRONOS_BASE_MODEL_PATH=/mnt/model/chronos-2 python3 -u run_benchmark.py --devic
 - 对比环境使用 Python 3.12、PyTorch 2.10.0、chronos-forecasting 3.0.0、transformers 5.12.1、peft 0.19.1、accelerate 1.16.0、NumPy 2.1.3 和 pandas 2.3.3。GPU 使用 CUDA 12.8 版 PyTorch，NPU 使用 torch_npu 2.10.0.post7。旧版 `requirements.txt` 与此环境有差异。
 - 默认依次评估基模、从基模做 LoRA 微调并评估、从基模做全参微调并评估。可用 `--mode base` 仅跑基模，或用 `--mode lora`、`--mode full` 在基模评估之后只跑一种微调。推理读取 `save_model/` 下本次新增的模型目录。
 - `selfconfig.RANDOM_SEED = 42` 控制 Python、NumPy、PyTorch、CUDA / NPU、Trainer 的 `seed` 与 `data_seed`。批量入口还会设置子进程的 `PYTHONHASHSEED`。加载模型前和调用 `fit` 前均重置随机状态，覆盖 LoRA 初始化。不同硬件仍可能存在数值差异。
-- 对比入口设置 `CHRONOS_BENCHMARK=1`，统一使用 FP32，禁用 BF16、FP16、TF32/HF32 加速，显存不足时退出以避免自动缩小批量。普通服务和原始脚本仍按原逻辑选择精度及处理显存不足。请保存日志以核对 `BENCHMARK_FIT` 和 `BENCHMARK_TRAINER` 两组参数。
-- `reports/<设备>_<时间戳>/` 下包含设置、每个模型每周的 `ts,actual,pre_value` 明细与汇总表 `wape.csv`。按时间戳一一对应，拒绝缺失、重复或非有限值。`wape_pct = 100 × Σ|预测值 − 真实值| / Σ|真实值|`，零电价点计入误差。每个模型的 `ALL` 行汇总全部 2688 个点。
-- 运行 `python3 -m unittest test_run_benchmark` 可离线测试时间对齐、WAPE 计算与模型版本选择。
+- 主实验沿用 Chronos-2 在当前环境下的默认训练精度。两端训练精度不同，结果用于比较各自默认配置的预测效果。三个方案都沿用原有推理配置。
+- 对比入口设置 `CHRONOS_BENCHMARK=1`，显存不足时退出以避免自动缩小批量。请保存日志，核对 `BENCHMARK_FIT` 传入的参数和 `BENCHMARK_TRAINER` 实际的训练参数。若 Trainer 的精度标志与方案不符，实验会中止。
+- `reports/<设备>_<精度方案>_<时间戳>/` 下包含设置、每个模型每周的 `ts,actual,pre_value` 明细与汇总表 `wape.csv`。按时间戳一一对应，拒绝缺失、重复或非有限值。`wape_pct = 100 × Σ|预测值 − 真实值| / Σ|真实值|`，零电价点计入误差。每个模型的 `ALL` 行汇总全部 2688 个点。
+- 运行 `python3 -m unittest test_run_benchmark` 可离线测试精度策略、时间对齐、WAPE 计算与模型版本选择。
+
+#### 训练精度方案
+
+两端使用相同的命令行选项。表中 FP32 和混合精度指 Trainer 训练策略，模型权重仍以 FP32 加载。
+
+| 选项 | A800 | 950DT |
+|---|---|---|
+| `--precision default`（省略时采用） | BF16 + FP32，允许 TF32 | FP32，保留后端默认设置 |
+| `--precision fp32` | FP32，关闭 TF32 | FP32，关闭 HF32 |
+| `--precision bf16` | BF16 + FP32，允许 TF32 | BF16 + FP32，允许 HF32 |
+
+直接运行 `ft_test.py` 或 `full_test.py` 时可用环境变量 `CHRONOS_TRAIN_PRECISION` 选择上述方案，默认值为 `default`。批量入口以 `--precision` 为准，仅对微调子进程传入所选训练方案。
 
 #### 零 Dropout 补充实验
 
-两端在上面的命令末尾增加 `--zero-dropout`。该模式保留原有抽样、随机种子、LoRA 初始化和训练超参数，仅将全参微调的 `dropout_rate` 和 LoRA 的 `lora_dropout` 设为 0。基模配置本身已为 0，补充实验跳过基模推理。训练开始时会检查模型的 Dropout 模块及注意力层的概率，非零时中止。结果写入 `reports/<设备>_dropout0_<时间戳>/`。不加该开关时，原有实验设置保持不变。
+在两端命令末尾增加 `--zero-dropout`，可与任一精度方案组合。此模式跳过基模推理，将两种微调的基模 `dropout_rate` 及 LoRA 的 `lora_dropout` 均设为 0，保留磁盘上的原始基模。训练开始时会检查模型的 Dropout 模块及注意力层的概率，非零时中止。结果写入 `reports/<设备>_<精度方案>_dropout0_<时间戳>/`。
 
 ### 1. 五个入口文件
 

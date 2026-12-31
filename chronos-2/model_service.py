@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 from selfconfig import (RANDOM_SEED, experiment_name, registered_name, artifact_path,
                         base_alias, wea_city_weight, model_feature, train_fit_params)
+from train_precision import check_training_precision, configure_training
 import local_test as local_config
 from utils.mlflow_client import GenericMlflowClient
 from utils.loader_config import BaseConfig
@@ -45,29 +46,18 @@ if not config_path.is_file():
 cfg = BaseConfig(str(config_path))
 ml_cfg = cfg.get_config("mlflow_access")
 
-# 跨设备对比单独限制计算精度，服务和普通脚本沿用原有精度设置。
+# 精度策略仅作用于训练，推理沿用生产配置。
+TRAIN_PRECISION = os.environ.get("CHRONOS_TRAIN_PRECISION", "default").strip().lower()
+if TRAIN_PRECISION in ("16+32", "bf16+fp32", "mixed"):
+    TRAIN_PRECISION = "bf16"
 BENCHMARK = os.environ.get("CHRONOS_BENCHMARK") == "1"
 ZERO_DROPOUT = BENCHMARK and os.environ.get("CHRONOS_ZERO_DROPOUT") == "1"
 _model_cache = {}
 _model_lock = threading.Lock()
 
 
-def configure_benchmark_precision():
-    if get_runtime_device().startswith("cuda"):
-        torch.backends.fp32_precision = "ieee"
-        torch.backends.cuda.matmul.fp32_precision = "ieee"
-        torch.backends.cudnn.fp32_precision = "ieee"
-    elif get_runtime_device().startswith("npu"):
-        torch.npu.matmul.allow_hf32 = False
-        torch.npu.conv.allow_hf32 = False
-    else:
-        raise RuntimeError("对比实验需要 CUDA 或 NPU 设备")
-
-
 def set_seed():
     """统一服务和本地实验的随机种子，在加载模型和初始化微调参数之前调用。"""
-    if BENCHMARK:
-        configure_benchmark_precision()
     random.seed(RANDOM_SEED)
     np.random.seed(RANDOM_SEED)
     torch.manual_seed(RANDOM_SEED)
@@ -682,10 +672,9 @@ class FinetuneModeAuditCallback(TrainerCallback):
                     "adam_epsilon", "max_grad_norm", "lr_scheduler_type", "warmup_steps",
                     "gradient_accumulation_steps", "dataloader_num_workers", "fp16", "bf16", "tf32")
             audit = {k: getattr(args, k) for k in keys}
-            audit.update(mode=self.mode, dtype=str(next(model.parameters()).dtype))
+            audit.update(mode=self.mode, precision=TRAIN_PRECISION, dtype=str(next(model.parameters()).dtype))
             logger.info("BENCHMARK_TRAINER %s", json.dumps(audit, sort_keys=True))
-            if args.fp16 or args.bf16 or args.tf32 or audit["dtype"] != "torch.float32":
-                raise RuntimeError("训练精度与 FP32 对比设置不符")
+            check_training_precision(TRAIN_PRECISION, get_runtime_device(), audit)
         if ZERO_DROPOUT:
             # Chronos Attention 的 dropout 是浮点属性，其他层使用 nn.Dropout。
             rates = [m.p for m in model.modules() if isinstance(m, torch.nn.Dropout)]
@@ -707,9 +696,11 @@ def fit_with_seed(pipeline, train_inputs, fit_params):
     # Chronos 在创建 Trainer 之前就会初始化 LoRA。
     set_seed()
     params = dict(fit_params, seed=RANDOM_SEED, data_seed=RANDOM_SEED)
+    if ZERO_DROPOUT:
+        # fit 根据基模 config 重建模型，LoRA 和全参均需关闭基模 Dropout。
+        pipeline.model.config.dropout_rate = 0.0
+    params.update(configure_training(TRAIN_PRECISION, get_runtime_device(), torch))
     if BENCHMARK:
-        # Chronos 默认仅在 CUDA SM80 及以上开启 BF16 和 TF32。
-        params.update(fp16=False, bf16=False, tf32=False, optim="adamw_torch_fused")
         audit = {k: v for k, v in params.items() if k not in ("callbacks", "output_dir")}
         logger.info("BENCHMARK_FIT %s", json.dumps(audit, sort_keys=True))
     return pipeline.fit(inputs=train_inputs, **params)
