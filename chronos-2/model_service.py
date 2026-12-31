@@ -31,7 +31,7 @@ import logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-from selfconfig import experiment_name,registered_name,artifact_path,base_alias,wea_city_weight,model_feature
+from selfconfig import experiment_name,registered_name,artifact_path,base_alias,wea_city_weight,model_feature,train_fit_params
 import local_test as local_config
 from utils.mlflow_client import GenericMlflowClient
 from utils.loader_config import BaseConfig
@@ -417,7 +417,7 @@ def choose_inference_data(data_his, data_fut, ts_col, target_col, pre_date, seq_
     else:
         miss_his_col = [col_i for col_i in his_col if col_i not in df_his.columns]
         logger.error(f'choose inference data, missing his features :{miss_his_col}')
-    # 未来特征
+    # 未来特征：18 列（feature_sys_fut + feature_wea_fut，真实推理可用口径）
     fut_must_col = [ts_col]
     fut_col = fut_must_col + model_feature['feature_sys_fut'] + model_feature['feature_wea_fut']
     if set(fut_col).issubset(df_fut.columns):
@@ -622,7 +622,7 @@ def model_predict(sys_his,wea_his,sys_fut,wea_fut,pre_date,seq_len,pred_len,freq
 
 def build_train_inputs(df, timecol, target_col, id_column):
     covariates = [i for i in df.columns if i not in [timecol, id_column, target_col]]
-    # fut_cov = list(set(covariates) - set(his_sys_cov))
+    # 原始口径：全部 27 个协变量均标为 known-future（future_covariates={c: None}）。
     inputs = []
     for item_id, group in df.groupby(id_column):
         inputs.append({
@@ -708,11 +708,18 @@ def model_train_chronos_full(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
             registered_name, base_alias, base_model_path=model_path)
         logger.info(f"模型加载 {time.time() - t1}s")
 
+        _fit_cfg = dict(train_fit_params.get("chronos2_full", {}))
+        _dropout = float(_fit_cfg.get("dropout_rate", 0.0))
+        if _dropout > 0:
+            # fit 内部 deepcopy model.config 后重建模型，改 config 即生效
+            pipeline.model.config.dropout_rate = _dropout
+            logger.info("全参微调开启模型 dropout_rate=%.3f", _dropout)
         with tempfile.TemporaryDirectory() as output_temp_dir:
 
             # ===== OOM 自动降 batch_size 重试 =====
             batch_size = 32
             min_batch_size = 4
+            # 调优后的训练超参（selfconfig.train_fit_params，2026-12-30/31 搜索：E096）
             finetuned_pipeline = None
 
             while True:
@@ -727,8 +734,8 @@ def model_train_chronos_full(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
                         "prediction_length": int(pred_len),
                         # "context_length": None,
                         "context_length": seq_len,
-                        "num_steps": 250,
-                        "learning_rate": 5e-5,
+                        "num_steps": int(_fit_cfg.get("num_steps", 250)),
+                        "learning_rate": float(_fit_cfg.get("learning_rate", 5e-5)),
                         "batch_size": batch_size,
                         "finetune_mode": "full",
                         "callbacks": [FinetuneModeAuditCallback("full")],
@@ -836,6 +843,8 @@ def model_train_chronos_lora(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
             # ===== OOM 自动降 batch_size 重试 =====
             batch_size = 32
             min_batch_size = 4
+            # 调优后的训练超参（selfconfig.train_fit_params，2026-12-30 搜索：E055）
+            _fit_cfg = dict(train_fit_params.get("chronos2_lora", {}))
             lora_finetuned_pipeline = None
             lora_config = {
                 "r": 8,  # 秩（rank），常用 4~16
@@ -857,8 +866,8 @@ def model_train_chronos_lora(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,t
                         "prediction_length": int(pred_len),
                         # "context_length": None,
                         "context_length": seq_len,
-                        "num_steps": 250,
-                        "learning_rate": 5e-5,
+                        "num_steps": int(_fit_cfg.get("num_steps", 250)),
+                        "learning_rate": float(_fit_cfg.get("learning_rate", 5e-5)),
                         "batch_size": batch_size,
                         "finetune_mode": "lora",
                         "callbacks": [FinetuneModeAuditCallback("lora")],
@@ -972,6 +981,8 @@ def model_train_old(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,target_col
             # ===== OOM 自动降 batch_size 重试 =====
             batch_size = 32
             min_batch_size = 4
+            # 调优后的训练超参（selfconfig.train_fit_params，2026-12-30 搜索：E055）
+            _fit_cfg = dict(train_fit_params.get("chronos2_lora", {}))
             lora_finetuned_pipeline = None
             lora_config = {
                 "r": 8,  # 秩（rank），常用 4~16
@@ -993,8 +1004,8 @@ def model_train_old(sys_his,wea_his,pred_len,seq_len,freq_ts,time_col,target_col
                         "prediction_length": int(pred_len),
                         # "context_length": None,
                         "context_length": seq_len,
-                        "num_steps": 250,
-                        "learning_rate": 5e-5,
+                        "num_steps": int(_fit_cfg.get("num_steps", 250)),
+                        "learning_rate": float(_fit_cfg.get("learning_rate", 5e-5)),
                         "batch_size": batch_size,
                         "finetune_mode": "lora",
                         "lora_config": lora_config,

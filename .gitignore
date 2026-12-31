@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+chronos-2/save_model/
+chronos-2/logs/
+chronos-2/npu_results/
+chronos-2/reports/
+chronos-2/output_data/

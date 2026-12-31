@@ -1,31 +1,6 @@
 target:	day_ahead_clearing_price
 
-20261201
-{
-  "ossSysHis": "wide-table/algorithmWideTable/SHANXI/20261130/模型推理输入_sx-daprice-v2_inferenceFile1_20261201_WT20261130103146038.csv",
-  "ossSysFut": "wide-table/algorithmWideTable/SHANXI/20261130/模型推理输入_sx-daprice-v2_inferenceFile2_20261201_WT20261130103149073.csv",
-  "ossWeaHis": "wide-table/algorithmWideTable/SHANXI/20261130/模型推理输入_sx-daprice-v2_inferenceFile3_20261201_WT20261130103152132.csv",
-  "ossWeaFut": "wide-table/algorithmWideTable/SHANXI/20261130/模型推理输入_sx-daprice-v2_inferenceFile4_20261201_WT20261130103155250.csv",
-  "preDate": "20261201",
-  "modelVersion": "202610280101"
-}
-
-20261208
-{
-  "ossSysHis": "wide-table/algorithmWideTable/SHANXI/20261207/模型推理输入_sx-daprice-v2_inferenceFile1_20261208_WT20261207103021057.csv",
-  "ossSysFut": "wide-table/algorithmWideTable/SHANXI/20261207/模型推理输入_sx-daprice-v2_inferenceFile2_20261208_WT20261207103027123.csv",
-  "ossWeaHis": "wide-table/algorithmWideTable/SHANXI/20261207/模型推理输入_sx-daprice-v2_inferenceFile3_20261208_WT20261207103030199.csv",
-  "ossWeaFut": "wide-table/algorithmWideTable/SHANXI/20261207/模型推理输入_sx-daprice-v2_inferenceFile4_20261208_WT20261207103039324.csv",
-  "preDate": "20261208",
-  "modelVersion": "202610280101"
-}
-
-20261215
-{
-  "ossSysHis": "wide-table/algorithmWideTable/SHANXI/20261214/模型推理输入_sx-daprice-v2_inferenceFile1_20261215_WT20261214103845412.csv",
-  "ossSysFut": "wide-table/algorithmWideTable/SHANXI/20261214/模型推理输入_sx-daprice-v2_inferenceFile2_20261215_WT20261214103848473.csv",
-  "ossWeaHis": "wide-table/algorithmWideTable/SHANXI/20261214/模型推理输入_sx-daprice-v2_inferenceFile3_20261215_WT20261214103851545.csv",
-  "ossWeaFut": "wide-table/algorithmWideTable/SHANXI/20261214/模型推理输入_sx-daprice-v2_inferenceFile4_20261215_WT20261214103854669.csv",
-  "preDate": "20261215",
-  "modelVersion": "202610280101"
-}
+20261103
+20261110
+20261117
+20261124
